@@ -14,6 +14,16 @@ public interface IScreen : IDisposable
     /// </summary>
     void OnDeactivated();
 
+    /// <summary>
+    /// 当窗口失去焦点时调用
+    /// </summary>
+    void OnWindowLostFocus();
+
+    /// <summary>
+    /// 当窗口获得焦点时调用
+    /// </summary>
+    void OnWindowGotFocus();
+
     void Update(GameTime gameTime);
 
     void Draw(GameTime gameTime);

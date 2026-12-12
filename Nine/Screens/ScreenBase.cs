@@ -15,6 +15,10 @@ public abstract class ScreenBase : IScreen
 
     public virtual void OnDeactivated() { }
 
+    public virtual void OnWindowLostFocus() { }
+
+    public virtual void OnWindowGotFocus() { }
+
     public abstract void Update(GameTime gameTime);
     public abstract void Draw(GameTime gameTime);
 

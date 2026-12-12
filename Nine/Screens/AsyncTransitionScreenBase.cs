@@ -21,6 +21,10 @@ public abstract class AsyncTransitionScreenBase(
 
     public virtual void OnDeactivated() { }
 
+    public virtual void OnWindowLostFocus() { }
+
+    public virtual void OnWindowGotFocus() { }
+
     public virtual void Update(GameTime gameTime)
     {
         // 前后界面各自照常更新

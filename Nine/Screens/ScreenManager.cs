@@ -9,6 +9,12 @@ internal enum NavigationDirection
     Pop,
 }
 
+internal enum FocusEvent
+{
+    LostFocus,
+    GotFocus,
+}
+
 internal enum TransitionDirection
 {
     Forward,
@@ -64,7 +70,53 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
 
     private object? _activeStatus = null;
 
+    // 导航期间不通知过渡屏幕, 只保留最后发生的焦点事件, 导航完成后交付给目标屏幕.
+    private FocusEvent? _pendingFocusEvent = null;
+
     public bool Transitioning => _activeStatus is INavigation;
+
+    public override void Initialize()
+    {
+        base.Initialize();
+        Game.Deactivated += OnGameDeactivated;
+        Game.Activated += OnGameActivated;
+    }
+
+    private static void NotifyFocusEvent(IScreen screen, FocusEvent focusEvent)
+    {
+        switch (focusEvent)
+        {
+            case FocusEvent.LostFocus:
+                screen.OnWindowLostFocus();
+                break;
+            case FocusEvent.GotFocus:
+                screen.OnWindowGotFocus();
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(focusEvent));
+        }
+    }
+
+    private void UpdateWindowFocus(FocusEvent focusEvent)
+    {
+        if (_activeStatus is IScreen activeScreen && _navigationRequest is null)
+        {
+            _pendingFocusEvent = null;
+            NotifyFocusEvent(activeScreen, focusEvent);
+        }
+        else
+            _pendingFocusEvent = focusEvent;
+    }
+
+    private void OnGameDeactivated(object? sender, EventArgs e)
+    {
+        UpdateWindowFocus(FocusEvent.LostFocus);
+    }
+
+    private void OnGameActivated(object? sender, EventArgs e)
+    {
+        UpdateWindowFocus(FocusEvent.GotFocus);
+    }
 
     public void Forward(
         Type targetScreenType,
@@ -221,6 +273,10 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
     {
         Debug.Assert(_navigationRequest is not null);
 
+        // 导航可能从失焦状态开始, 此时没有新的焦点事件, 补充一次失焦通知.
+        if (_pendingFocusEvent is null && !Game.IsActive)
+            _pendingFocusEvent = FocusEvent.LostFocus;
+
         IScreen? prevScreen;
         IScreen? nextScreen = null;
         ITransitionScreen? transitionScreen = null;
@@ -321,6 +377,13 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
         }
         _activeStatus = nextScreen;
         nextScreen.OnActivated();
+
+        // 新屏幕激活后交付 pending 焦点事件; 但注意: OnActivated 可能已经请求下一次导航.
+        if (_pendingFocusEvent is { } focusEvent && _navigationRequest is null)
+        {
+            _pendingFocusEvent = null;
+            NotifyFocusEvent(nextScreen, focusEvent);
+        }
     }
 
     public override void Update(GameTime gameTime)
@@ -373,11 +436,14 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
 
     protected override void Dispose(bool disposing)
     {
-        base.Dispose(disposing);
-
         if (disposing)
         {
+            Game.Deactivated -= OnGameDeactivated;
+            Game.Activated -= OnGameActivated;
+
             // TODO: 释放栈中所有界面
         }
+
+        base.Dispose(disposing);
     }
 }

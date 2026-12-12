@@ -11,9 +11,10 @@ public class FontSystemLoader : IAssetLoader<FontSystem>
 
         var directory = path.GetDirectory();
         foreach (var file in path.GetName().Split(':'))
-            fontSystem.AddFont(
-                fs.OpenFile(UPath.Combine(directory, file), FileMode.Open, FileAccess.Read)
-            );
+        {
+            using var stream = fs.OpenFile(UPath.Combine(directory, file), FileMode.Open, FileAccess.Read);
+            fontSystem.AddFont(stream);
+        }
 
         return fontSystem;
     }

@@ -8,14 +8,30 @@ namespace Nine.Screens;
 public abstract class AsyncTransitionScreenBase(
     IScreen prevScreen,
     ITaskLike<IScreen> nextScreenTask
-) : ITransitionScreen
+) : IRetargetableTransitionScreen
 {
+    private IScreen? _retargetedNextScreen;
+
     public IScreen PrevScreen => prevScreen;
 
     public IScreen? NextScreen =>
-        nextScreenTask.IsCompletedSuccessfully ? nextScreenTask.Result : null;
+        _retargetedNextScreen
+        ?? (nextScreenTask.IsCompletedSuccessfully ? nextScreenTask.Result : null);
 
     public TransitionState TransitionState { get; protected set; } = TransitionState.Pending;
+
+    public virtual void ValidateTarget(Type targetScreenType)
+    {
+        var requiredTargetType = typeof(IScreen);
+        if (!requiredTargetType.IsAssignableFrom(targetScreenType))
+            throw new ArgumentException(
+                $"过渡屏幕 {GetType()} 要求目标类型为 {requiredTargetType}, "
+                    + $"实际目标类型为 {targetScreenType}.",
+                nameof(targetScreenType)
+            );
+    }
+
+    public virtual void Retarget(IScreen nextScreen) => _retargetedNextScreen = nextScreen;
 
     public virtual void OnActivated() { }
 

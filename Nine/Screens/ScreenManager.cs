@@ -3,10 +3,22 @@ using Microsoft.Xna.Framework;
 
 namespace Nine.Screens;
 
+public enum ExistingTransitionPolicy
+{
+    // 替换完成后销毁栈中保存的返回过渡.
+    Dispose,
+
+    // 替换完成后保留返回过渡, 并将其目标屏幕改为新屏幕.
+    Preserve,
+}
+
 internal enum NavigationDirection
 {
     Push,
     Pop,
+
+    // 替换当前屏幕, 保留下层屏幕栈.
+    Replace,
 }
 
 internal enum FocusEvent
@@ -24,6 +36,9 @@ internal enum TransitionDirection
 internal interface INavigation
 {
     NavigationDirection NavigationDirection { get; }
+
+    // 替换导航的返回过渡处置策略; 非替换导航为空.
+    ExistingTransitionPolicy? ExistingTransitionPolicy { get; }
 }
 
 internal interface INavigationWithTransition : INavigation
@@ -37,7 +52,8 @@ internal record NavigationWithoutTransition(
     NavigationDirection NavigationDirection,
     IScreen? PrevScreen,
     IScreen NextScreen,
-    IReadOnlyDictionary<string, object>? Query
+    IReadOnlyDictionary<string, object>? Query,
+    ExistingTransitionPolicy? ExistingTransitionPolicy = null
 ) : INavigation;
 
 internal record NavigationWithTransition(
@@ -46,7 +62,8 @@ internal record NavigationWithTransition(
     ITransitionScreen TransitionScreen,
     IScreen NextScreen,
     TransitionDirection TransitionDirection,
-    IReadOnlyDictionary<string, object>? Query
+    IReadOnlyDictionary<string, object>? Query,
+    ExistingTransitionPolicy? ExistingTransitionPolicy = null
 ) : INavigationWithTransition;
 
 internal record NavigationWithAsynchronousTransition(
@@ -55,7 +72,8 @@ internal record NavigationWithAsynchronousTransition(
     ITransitionScreen TransitionScreen,
     ITaskLike<IScreen> NextScreenTask,
     TransitionDirection TransitionDirection,
-    IReadOnlyDictionary<string, object>? Query
+    IReadOnlyDictionary<string, object>? Query,
+    ExistingTransitionPolicy? ExistingTransitionPolicy = null
 ) : INavigationWithTransition;
 
 internal record StackedScreen(IScreen Screen, ITransitionScreen? Departure);
@@ -118,12 +136,49 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
         UpdateWindowFocus(FocusEvent.GotFocus);
     }
 
-    public void Forward(
+    /// <summary>
+    /// 在创建替换导航前, 校验保留策略与栈顶返回过渡是否接受新的目标屏幕类型.
+    /// </summary>
+    private void ValidateExistingTransition(
         Type targetScreenType,
-        object? context = null,
-        Type? transitionScreenType = null,
-        object? transitionArguments = null,
-        IReadOnlyDictionary<string, object>? query = null
+        ExistingTransitionPolicy existingTransitionPolicy
+    )
+    {
+        if (
+            existingTransitionPolicy != ExistingTransitionPolicy.Dispose
+            && existingTransitionPolicy != ExistingTransitionPolicy.Preserve
+        )
+            throw new ArgumentOutOfRangeException(nameof(existingTransitionPolicy));
+
+        // Dispose 策略会清除返回过渡, 空栈没有返回过渡.
+        if (existingTransitionPolicy == ExistingTransitionPolicy.Dispose || _screenStack.Count == 0)
+            return;
+
+        // 栈顶 Departure 是进入当前屏幕时保存的返回过渡.
+        if (_screenStack.Peek().Departure is not { } departure)
+            return;
+
+        if (departure is not IRetargetableTransitionScreen retargetable)
+            throw new NotSupportedException($"返回过渡 {departure.GetType()} 不支持保留.");
+
+        if (retargetable.TransitionState != TransitionState.Completed)
+            throw new InvalidOperationException($"返回过渡 {departure.GetType()} 尚未完成, 无法保留.");
+
+        // 保留返回过渡时, 由过渡自身校验新的目标屏幕类型.
+        retargetable.ValidateTarget(targetScreenType);
+    }
+
+    /// <summary>
+    /// 创建同步导航请求; 替换导航在创建目标屏幕前校验返回过渡.
+    /// </summary>
+    private void RequestNavigation(
+        NavigationDirection navigationDirection,
+        Type targetScreenType,
+        object? context,
+        Type? transitionScreenType,
+        object? transitionArguments,
+        IReadOnlyDictionary<string, object>? query,
+        ExistingTransitionPolicy? existingTransitionPolicy
     )
     {
         Debug.Assert(targetScreenType.IsAssignableTo(typeof(IScreen)));
@@ -134,6 +189,15 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
         // 获取当前界面
         var currentScreen = _activeStatus as IScreen;
 
+        if (navigationDirection == NavigationDirection.Replace)
+        {
+            if (currentScreen is null)
+                throw new InvalidOperationException("当前屏幕为空, 无法替换屏幕!");
+
+            // 替换请求创建前确认保留策略与新的目标屏幕类型兼容.
+            ValidateExistingTransition(targetScreenType, existingTransitionPolicy!.Value);
+        }
+
         // 创建下一个界面
         var targetScreen = screenFactory.CreateScreen(targetScreenType, context);
 
@@ -141,10 +205,11 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
         {
             // 若无须过渡, 则直接切换到下一个界面
             _navigationRequest = new NavigationWithoutTransition(
-                NavigationDirection.Push,
+                navigationDirection,
                 currentScreen,
                 targetScreen,
-                query
+                query,
+                existingTransitionPolicy
             );
         }
         else
@@ -152,7 +217,7 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
             // 若指定了过渡, 则创建并切换到过渡界面
             Debug.Assert(transitionScreenType.IsAssignableTo(typeof(ITransitionScreen)));
             if (currentScreen is null)
-                throw new InvalidOperationException("当前界面为空, 无法创建过渡!");
+                throw new InvalidOperationException("当前屏幕为空, 无法创建过渡!");
             var transitionScreen = screenFactory.CreateTransitionScreen(
                 transitionScreenType,
                 currentScreen,
@@ -160,14 +225,109 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
                 transitionArguments
             );
             _navigationRequest = new NavigationWithTransition(
-                NavigationDirection.Push,
+                navigationDirection,
                 currentScreen,
                 transitionScreen,
                 targetScreen,
                 TransitionDirection.Forward,
-                query
+                query,
+                existingTransitionPolicy
             );
         }
+    }
+
+    public void Forward(
+        Type targetScreenType,
+        object? context = null,
+        Type? transitionScreenType = null,
+        object? transitionArguments = null,
+        IReadOnlyDictionary<string, object>? query = null
+    )
+    {
+        RequestNavigation(
+            NavigationDirection.Push,
+            targetScreenType,
+            context,
+            transitionScreenType,
+            transitionArguments,
+            query,
+            null
+        );
+    }
+
+    /// <summary>
+    /// 用目标屏幕替换当前屏幕, 并指定栈中返回过渡的处置策略.
+    /// </summary>
+    public void Replace(
+        Type targetScreenType,
+        ExistingTransitionPolicy existingTransitionPolicy,
+        object? context = null,
+        Type? transitionScreenType = null,
+        object? transitionArguments = null,
+        IReadOnlyDictionary<string, object>? query = null
+    )
+    {
+        RequestNavigation(
+            NavigationDirection.Replace,
+            targetScreenType,
+            context,
+            transitionScreenType,
+            transitionArguments,
+            query,
+            existingTransitionPolicy
+        );
+    }
+
+    // 创建异步导航请求; 替换导航在启动目标加载前校验返回过渡.
+    private void RequestNavigation2(
+        NavigationDirection navigationDirection,
+        Type targetScreenType,
+        Task<object?> contextTask,
+        Type transitionScreenType,
+        object? transitionArguments,
+        IReadOnlyDictionary<string, object>? query,
+        ExistingTransitionPolicy? existingTransitionPolicy
+    )
+    {
+        Debug.Assert(targetScreenType.IsAssignableTo(typeof(IScreen)));
+
+        if (_navigationRequest is INavigation)
+            throw new InvalidOperationException("当前正在发生导航, 禁止再次发生导航!");
+
+        // 获取当前界面
+        var currentScreen = _activeStatus as IScreen;
+
+        if (navigationDirection == NavigationDirection.Replace)
+        {
+            if (currentScreen is null)
+                throw new InvalidOperationException("当前屏幕为空, 无法替换屏幕!");
+
+            // 异步目标加载开始前确认保留策略与新的目标屏幕类型兼容.
+            ValidateExistingTransition(targetScreenType, existingTransitionPolicy!.Value);
+        }
+
+        // 创建并切换到过渡界面
+        Debug.Assert(transitionScreenType.IsAssignableTo(typeof(ITransitionScreen)));
+        if (currentScreen is null)
+            throw new InvalidOperationException("当前屏幕为空, 无法创建过渡!");
+
+        // 创建下一个界面
+        var targetScreenTask = screenFactory.CreateScreen2(targetScreenType, contextTask);
+        var transitionScreen = screenFactory.CreateTransitionScreen2(
+            transitionScreenType,
+            currentScreen,
+            targetScreenTask,
+            transitionArguments
+        );
+        _navigationRequest = new NavigationWithAsynchronousTransition(
+            navigationDirection,
+            currentScreen,
+            transitionScreen,
+            targetScreenTask,
+            TransitionDirection.Forward,
+            query,
+            existingTransitionPolicy
+        );
     }
 
     public void Forward2(
@@ -178,34 +338,37 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
         IReadOnlyDictionary<string, object>? query = null
     )
     {
-        Debug.Assert(targetScreenType.IsAssignableTo(typeof(IScreen)));
-
-        if (_navigationRequest is INavigation)
-            throw new InvalidOperationException("当前正在发生导航, 禁止再次发生导航!");
-
-        // 获取当前界面
-        var currentScreen = _activeStatus as IScreen;
-
-        // 创建下一个界面
-        var targetScreenTask = screenFactory.CreateScreen2(targetScreenType, contextTask);
-
-        // 创建并切换到过渡界面
-        Debug.Assert(transitionScreenType.IsAssignableTo(typeof(ITransitionScreen)));
-        if (currentScreen is null)
-            throw new InvalidOperationException("当前界面为空, 无法创建过渡!");
-        var transitionScreen = screenFactory.CreateTransitionScreen2(
-            transitionScreenType,
-            currentScreen,
-            targetScreenTask,
-            transitionArguments
-        );
-        _navigationRequest = new NavigationWithAsynchronousTransition(
+        RequestNavigation2(
             NavigationDirection.Push,
-            currentScreen,
-            transitionScreen,
-            targetScreenTask,
-            TransitionDirection.Forward,
-            query
+            targetScreenType,
+            contextTask,
+            transitionScreenType,
+            transitionArguments,
+            query,
+            null
+        );
+    }
+
+    /// <summary>
+    /// 异步创建目标屏幕并替换当前屏幕, 同时指定返回过渡的处置策略.
+    /// </summary>
+    public void Replace2(
+        Type targetScreenType,
+        Task<object?> contextTask,
+        Type transitionScreenType,
+        ExistingTransitionPolicy existingTransitionPolicy,
+        object? transitionArguments = null,
+        IReadOnlyDictionary<string, object>? query = null
+    )
+    {
+        RequestNavigation2(
+            NavigationDirection.Replace,
+            targetScreenType,
+            contextTask,
+            transitionScreenType,
+            transitionArguments,
+            query,
+            existingTransitionPolicy
         );
     }
 
@@ -283,11 +446,11 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
         IReadOnlyDictionary<string, object>? query = null;
 
         if (_navigationRequest is NavigationWithoutTransition navigation1)
-            (_, prevScreen, nextScreen, query) = navigation1;
+            (_, prevScreen, nextScreen, query, _) = navigation1;
         else if (_navigationRequest is NavigationWithTransition navigation2)
-            (_, prevScreen, transitionScreen, nextScreen, _, query) = navigation2;
+            (_, prevScreen, transitionScreen, nextScreen, _, query, _) = navigation2;
         else if (_navigationRequest is NavigationWithAsynchronousTransition navigation3)
-            (_, prevScreen, transitionScreen, _, _, query) = navigation3;
+            (_, prevScreen, transitionScreen, _, _, query, _) = navigation3;
         else
             throw new NotImplementedException();
 
@@ -340,18 +503,18 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
         if (_activeStatus is NavigationWithoutTransition navigation1)
         {
             // 当导航无须过渡时, 总是执行导航
-            (dir, prevScreen, nextScreen, _) = navigation1;
+            (dir, prevScreen, nextScreen, _, _) = navigation1;
             transDir = TransitionDirection.Forward;
         }
         else if (_activeStatus is NavigationWithTransition navigation2)
         {
-            (dir, prevScreen, transitionScreen, nextScreen, transDir, _) = navigation2;
+            (dir, prevScreen, transitionScreen, nextScreen, transDir, _, _) = navigation2;
             Debug.Assert(transitionScreen.TransitionState == GetTargetTransitionState(transDir));
         }
         else if (_activeStatus is NavigationWithAsynchronousTransition navigation3)
         {
             ITaskLike<IScreen> nextScreenTask;
-            (dir, prevScreen, transitionScreen, nextScreenTask, transDir, _) = navigation3;
+            (dir, prevScreen, transitionScreen, nextScreenTask, transDir, _, _) = navigation3;
             Debug.Assert(transitionScreen.TransitionState == GetTargetTransitionState(transDir));
             Debug.Assert(nextScreenTask.IsCompleted);
             nextScreen = nextScreenTask.Result;
@@ -371,6 +534,28 @@ public sealed class ScreenManager(IScreenFactory screenFactory, Game game)
                 var (_, originalTransition) = _screenStack.Pop();
                 if (!ReferenceEquals(originalTransition, transitionScreen))
                     originalTransition?.Dispose();
+            }
+            else if (dir is NavigationDirection.Replace)
+            {
+                if (_screenStack.Count > 0)
+                {
+                    var policy = ((INavigation)_activeStatus).ExistingTransitionPolicy!.Value;
+                    var (screen, departure) = _screenStack.Peek();
+
+                    // 保留策略将返回过渡绑定到新目标; 销毁策略清除栈顶的返回过渡.
+                    if (policy == ExistingTransitionPolicy.Preserve && departure is not null)
+                        ((IRetargetableTransitionScreen)departure).Retarget(nextScreen);
+                    else
+                    {
+                        departure?.Dispose();
+                        _screenStack.Pop();
+                        _screenStack.Push(new(screen, null));
+                    }
+                }
+
+                // 返回过渡处理完成后再销毁旧屏幕与本次替换过渡.
+                prevScreen.Dispose();
+                transitionScreen?.Dispose();
             }
             else
                 throw new NotImplementedException();
